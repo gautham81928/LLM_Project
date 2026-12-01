@@ -1,0 +1,5 @@
+google-genai
+pandas
+matplotlib
+python-dotenv
+cryptography==45.0.7
