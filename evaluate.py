@@ -1,193 +1,368 @@
+
 import os
 import re
 import pandas as pd
 
-INPUT_FILE = "results/responses.csv"
-OUTPUT_FILE = "results/automatic_evaluation.csv"
 
-if not os.path.exists(INPUT_FILE):
-    raise FileNotFoundError(INPUT_FILE)
+# ============================================================
+# CONFIGURATION
+# ============================================================
 
-responses = pd.read_csv(INPUT_FILE)
+RESULTS_DIR = "results"
 
-benchmark = pd.read_csv("benchmark.csv")
+RESPONSES_FILE = os.path.join(RESULTS_DIR, "responses.csv")
+BENCHMARK_FILE = "benchmark.csv"
 
-# Remove failed responses
-responses = responses[
-    responses["status"] == "success"
-].copy()
+OUTPUT_FILE = os.path.join(RESULTS_DIR, "automatic_evaluation.csv")
+SUMMARY_FILE = os.path.join(RESULTS_DIR, "evaluation_summary.csv")
 
-responses = responses.merge(
-    benchmark[
-        ["prompt_id", "word_limit"]
-    ],
-    on="prompt_id",
-    how="left"
-)
+REQUIRED_RESPONSE_COLUMNS = [
+    "prompt_id",
+    "model_name",
+    "budget",
+    "response",
+    "status",
+]
 
-
-def word_count(text):
-
-    text = str(text)
-
-    return len(
-        re.findall(
-            r"\b[\w'-]+\b",
-            text
-        )
-    )
+METRIC_COLUMNS = [
+    "word_count",
+    "sentence_count",
+    "bullet_count",
+    "numbered_count",
+    "paragraph_count",
+    "word_limit_satisfied",
+]
 
 
-def sentence_count(text):
+# ============================================================
+# METRIC FUNCTIONS
+# ============================================================
+
+def count_words(text):
+    """Count words in a response."""
+    if pd.isna(text):
+        return 0
+
+    return len(str(text).split())
+
+
+def count_sentences(text):
+    """Estimate the number of sentences."""
+    if pd.isna(text) or not str(text).strip():
+        return 0
 
     text = str(text).strip()
 
-    if not text:
+    # Count sentence-ending punctuation.
+    matches = re.findall(r'[.!?]+(?=\s|$)', text)
+
+    return len(matches)
+
+
+def count_bullets(text):
+    """Count bullet-list lines."""
+    if pd.isna(text):
         return 0
 
-    return len(
-        re.findall(
-            r'[.!?](?:\s|$)',
-            text
-        )
+    lines = str(text).splitlines()
+
+    return sum(
+        1 for line in lines
+        if re.match(r"^\s*[-*+]\s+", line)
     )
 
 
-def bullet_count(text):
+def count_numbered_items(text):
+    """Count numbered-list lines."""
+    if pd.isna(text):
+        return 0
 
-    return len(
-        re.findall(
-            r"(?m)^\s*[-*]\s+",
-            str(text)
-        )
+    lines = str(text).splitlines()
+
+    return sum(
+        1 for line in lines
+        if re.match(r"^\s*\d+[.)]\s+", line)
     )
 
 
-def numbered_count(text):
+def count_paragraphs(text):
+    """Count nonempty paragraphs."""
+    if pd.isna(text) or not str(text).strip():
+        return 0
 
-    return len(
-        re.findall(
-            r"(?m)^\s*\d+[.)]\s+",
-            str(text)
-        )
-    )
+    paragraphs = re.split(r"\n\s*\n", str(text).strip())
 
-
-def paragraph_count(text):
-
-    parts = [
-        p.strip()
-        for p in str(text).split("\n\n")
+    return len([
+        p for p in paragraphs
         if p.strip()
-    ]
-
-    return len(parts)
+    ])
 
 
-responses["word_count"] = responses[
-    "response"
-].apply(word_count)
+def check_word_limit(response, word_limit):
+    """Check whether a response meets its maximum word limit."""
 
-responses["sentence_count"] = responses[
-    "response"
-].apply(sentence_count)
-
-responses["bullet_count"] = responses[
-    "response"
-].apply(bullet_count)
-
-responses["numbered_count"] = responses[
-    "response"
-].apply(numbered_count)
-
-responses["paragraph_count"] = responses[
-    "response"
-].apply(paragraph_count)
-
-# Word limit compliance
-def check_word_limit(row):
-
-    limit = row["word_limit"]
-
-    if pd.isna(limit):
+    if pd.isna(response) or pd.isna(word_limit):
         return None
 
-    return int(
-        row["word_count"] <= int(limit)
+    try:
+        limit = int(word_limit)
+    except (ValueError, TypeError):
+        return None
+
+    return count_words(response) <= limit
+
+
+# ============================================================
+# LOAD DATA
+# ============================================================
+
+def load_data():
+
+    if not os.path.exists(RESPONSES_FILE):
+        raise FileNotFoundError(
+            f"Missing file: {RESPONSES_FILE}\n"
+            "Run run_experiment.py first or create a test dataset."
+        )
+
+    if not os.path.exists(BENCHMARK_FILE):
+        raise FileNotFoundError(
+            f"Missing file: {BENCHMARK_FILE}"
+        )
+
+    responses = pd.read_csv(RESPONSES_FILE)
+    benchmark = pd.read_csv(BENCHMARK_FILE)
+
+    missing_columns = [
+        col for col in REQUIRED_RESPONSE_COLUMNS
+        if col not in responses.columns
+    ]
+
+    if missing_columns:
+        raise ValueError(
+            "responses.csv is missing required columns: "
+            + ", ".join(missing_columns)
+        )
+
+    if "prompt_id" not in benchmark.columns:
+        raise ValueError(
+            "benchmark.csv must contain a prompt_id column."
+        )
+
+    return responses, benchmark
+
+
+# ============================================================
+# EVALUATION
+# ============================================================
+
+def evaluate_responses(responses, benchmark):
+
+    # Keep successful model responses only.
+    successful = responses[
+        responses["status"].astype(str).str.lower() == "success"
+    ].copy()
+
+    # Define output columns even if no responses are available.
+    if successful.empty:
+
+        print("No successful responses to evaluate.")
+
+        empty_columns = list(responses.columns) + [
+            col for col in METRIC_COLUMNS
+            if col not in responses.columns
+        ]
+
+        evaluated = pd.DataFrame(columns=empty_columns)
+
+        return evaluated
+
+    # Merge benchmark metadata into responses.
+    metadata_columns = [
+        col for col in [
+            "prompt_id",
+            "category",
+            "constraint_count",
+            "word_limit",
+        ]
+        if col in benchmark.columns
+    ]
+
+    benchmark_metadata = benchmark[metadata_columns].drop_duplicates(
+        subset=["prompt_id"]
     )
 
+    evaluated = successful.merge(
+        benchmark_metadata,
+        on="prompt_id",
+        how="left",
+        suffixes=("", "_benchmark"),
+    )
 
-responses["word_limit_satisfied"] = responses.apply(
-    check_word_limit,
-    axis=1
-)
+    # Evaluate each response.
+    evaluated["word_count"] = evaluated["response"].apply(
+        count_words
+    )
 
-responses.to_csv(
-    OUTPUT_FILE,
-    index=False
-)
+    evaluated["sentence_count"] = evaluated["response"].apply(
+        count_sentences
+    )
 
-print("Saved:", OUTPUT_FILE)
+    evaluated["bullet_count"] = evaluated["response"].apply(
+        count_bullets
+    )
 
-print("\nBasic statistics:")
+    evaluated["numbered_count"] = evaluated["response"].apply(
+        count_numbered_items
+    )
 
-print(
-    responses.groupby(
-        ["model_name", "budget"]
-    )[
-        [
+    evaluated["paragraph_count"] = evaluated["response"].apply(
+        count_paragraphs
+    )
+
+    if "word_limit" in evaluated.columns:
+
+        evaluated["word_limit_satisfied"] = evaluated.apply(
+            lambda row: check_word_limit(
+                row["response"],
+                row["word_limit"]
+            ),
+            axis=1,
+        )
+
+    else:
+
+        evaluated["word_limit_satisfied"] = None
+
+    return evaluated
+
+
+# ============================================================
+# SUMMARY
+# ============================================================
+
+def create_summary(evaluated):
+
+    if evaluated.empty:
+
+        print("No summary generated because there are no responses.")
+
+        return pd.DataFrame()
+
+    grouping_columns = [
+        col for col in [
+            "model_name",
+            "budget",
+            "category",
+        ]
+        if col in evaluated.columns
+    ]
+
+    if not grouping_columns:
+        print("No grouping columns available.")
+        return pd.DataFrame()
+
+    numeric_metrics = [
+        col for col in [
             "word_count",
             "sentence_count",
             "bullet_count",
             "numbered_count",
             "paragraph_count",
         ]
-    ].mean()
-)
-def exact_sentence_count(text, expected):
-    
-    return sentence_count(text) == expected
+        if col in evaluated.columns
+    ]
+
+    summary = evaluated.groupby(
+        grouping_columns,
+        dropna=False
+    )[numeric_metrics].mean().reset_index()
+
+    if "word_limit_satisfied" in evaluated.columns:
+
+        compliance = evaluated.groupby(
+            grouping_columns,
+            dropna=False
+        )["word_limit_satisfied"].mean().reset_index()
+
+        summary = summary.merge(
+            compliance,
+            on=grouping_columns,
+            how="left",
+        )
+
+    return summary
 
 
-def exact_bullet_count(text, expected):
+# ============================================================
+# MAIN
+# ============================================================
 
-    return bullet_count(text) == expected
+def main():
 
+    os.makedirs(RESULTS_DIR, exist_ok=True)
 
-def exact_numbered_count(text, expected):
+    responses, benchmark = load_data()
 
-    return numbered_count(text) == expected
-
-
-def exact_paragraph_count(text, expected):
-
-    return paragraph_count(text) == expected
-
-
-def contains_terms(text, terms):
-
-    text = str(text).lower()
-
-    return all(
-        term.lower() in text
-        for term in terms
+    evaluated = evaluate_responses(
+        responses,
+        benchmark
     )
 
-
-def under_word_limit(text, limit):
-
-    return word_count(text) <= limit
-text = """
-- Solar energy uses sunlight.
-- Wind energy uses wind.
-- Hydropower uses moving water.
-"""
-
-print(exact_bullet_count(text, 3))
-
-print(
-    contains_terms(
-        text,
-        ["solar", "wind", "hydropower"]
+    evaluated.to_csv(
+        OUTPUT_FILE,
+        index=False
     )
-)
+
+    print(f"Saved: {OUTPUT_FILE}")
+
+    if evaluated.empty:
+
+        # Create an empty summary file with headers.
+        pd.DataFrame().to_csv(
+            SUMMARY_FILE,
+            index=False
+        )
+
+        print("No successful responses were available.")
+        print("Evaluation completed without errors.")
+
+        return
+
+    summary = create_summary(evaluated)
+
+    summary.to_csv(
+        SUMMARY_FILE,
+        index=False
+    )
+
+    print(f"Saved: {SUMMARY_FILE}")
+
+    print("\nBasic statistics:")
+
+    print(
+        evaluated[
+            [
+                "word_count",
+                "sentence_count",
+                "bullet_count",
+                "numbered_count",
+                "paragraph_count",
+            ]
+        ].describe()
+    )
+
+    if "word_limit_satisfied" in evaluated.columns:
+
+        print("\nWord-limit compliance rate:")
+
+        print(
+            evaluated["word_limit_satisfied"].mean()
+        )
+
+    print("\nEvaluation summary:")
+
+    print(summary.to_string(index=False))
+
+
+if __name__ == "__main__":
+    main()
