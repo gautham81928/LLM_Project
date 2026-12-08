@@ -4,42 +4,45 @@ import time
 import random
 import pandas as pd
 
+from pathlib import Path
 from dotenv import load_dotenv
-from google import genai
+from anthropic import Anthropic
 
-load_dotenv()
+BASE_DIR = Path(__file__).resolve().parent
 
-API_KEY = os.getenv("GEMINI_API_KEY")
+load_dotenv(BASE_DIR / ".env")
+
+API_KEY = os.getenv("ANTHROPIC_API_KEY")
 
 if not API_KEY:
-    raise RuntimeError("GEMINI_API_KEY is missing from .env.")
+    raise RuntimeError("ANTHROPIC_API_KEY is missing from .env.")
 
-client = genai.Client(api_key=API_KEY)
+client = Anthropic(
+    api_key=API_KEY,
+    max_retries=0,
+)
 
 MODELS = {
-    "flash": os.getenv("GEMINI_FLASH_MODEL"),
-    "pro": os.getenv("GEMINI_PRO_MODEL"),
+    "haiku": os.getenv("CLAUDE_HAIKU_MODEL", "claude-haiku-5-5"),
+    "sonnet": os.getenv("CLAUDE_SONNET_MODEL", "claude-sonnet-5-5"),
 }
-
-if not all(MODELS.values()):
-    raise RuntimeError("Model IDs missing in .env.")
 
 BUDGETS = {
     "low": 128,
     "standard": 512,
 }
 
-TEMPERATURE = 0
+TEMPERATURE = None
 
 # Retry configuration
 MAX_RETRIES = 5
 BASE_DELAY = 5
 
-os.makedirs("results", exist_ok=True)
+os.makedirs(BASE_DIR / "results", exist_ok=True)
 
-benchmark = pd.read_csv("benchmark.csv")
+benchmark = pd.read_csv(BASE_DIR / "benchmark.csv")
 
-OUTPUT_FILE = "results/responses.csv"
+OUTPUT_FILE = BASE_DIR / "results" / "claude_responses.csv"
 
 columns = [
     "prompt_id",
@@ -87,7 +90,7 @@ if not responses.empty:
         existing.add(
             (
                 str(row["prompt_id"]),
-                str(row["model_name"]),
+                str(row["model_id"]),
                 str(row["budget"]),
             )
         )
@@ -103,28 +106,31 @@ def run_request(model_id, prompt, max_tokens):
 
         try:
 
-            interaction = client.interactions.create(
+            result = client.messages.create(
                 model=model_id,
-                input=prompt,
-                generation_config={
-                    "max_output_tokens": max_tokens,
-                },
+                max_tokens=max_tokens,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": prompt,
+                    }
+                ],
             )
 
-            return interaction
+            return result
 
         except Exception as e:
 
             error_text = str(e).lower()
+            status_code = getattr(e, "status_code", None)
 
             retryable = (
-                "429" in error_text
-                or "503" in error_text
-                or "500" in error_text
-                or "504" in error_text
+                status_code in (408, 429, 500, 502, 503, 504, 529)
                 or "resource_exhausted" in error_text
                 or "unavailable" in error_text
                 or "timeout" in error_text
+                or "overloaded" in error_text
+                or "connection" in error_text
             )
 
             if not retryable or attempt == MAX_RETRIES - 1:
@@ -155,7 +161,7 @@ for _, row in benchmark.iterrows():
 
             key = (
                 prompt_id,
-                model_name,
+                model_id,
                 budget_name,
             )
 
@@ -194,27 +200,31 @@ for _, row in benchmark.iterrows():
                     max_tokens=max_tokens,
                 )
 
-                record["response"] = (
-                    getattr(result, "output_text", None) or ""
+                # Extract Claude's text response
+                record["response"] = "".join(
+                    block.text
+                    for block in result.content
+                    if block.type == "text"
                 )
 
-                record["status"] = "success"
-
+                # Extract token usage
                 usage = getattr(result, "usage", None)
 
                 if usage:
 
                     record["input_tokens"] = getattr(
                         usage,
-                        "total_input_tokens",
+                        "input_tokens",
                         None,
                     )
 
                     record["output_tokens"] = getattr(
                         usage,
-                        "total_output_tokens",
+                        "output_tokens",
                         None,
                     )
+
+                record["status"] = "success"
 
                 # Mark as completed only after successful response
                 existing.add(key)
